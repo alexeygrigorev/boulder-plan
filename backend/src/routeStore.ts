@@ -25,6 +25,8 @@ import type {
   UserRouteStatus,
 } from "./routeTypes.ts";
 import { SEED_GYMS, SEED_ROUTES } from "./routeSeed.ts";
+import type { PoolClient } from "pg";
+import { getItem, journalWrite, type Database } from "./postgres.ts";
 
 export interface CatalogMeta {
   updatedAt: string | null;
@@ -124,6 +126,15 @@ export async function saveRoutesDoc(d: RoutesDoc): Promise<void> {
   const file = dataFile();
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(d, null, 1));
+}
+
+export async function loadPostgresRoutes(db: Database): Promise<RoutesDoc> {
+  const item = await getItem(db, ROUTES_PK);
+  return item ? normalizeDoc(item.doc) : seedDoc();
+}
+
+export async function savePostgresRoutes(client: PoolClient, doc: RoutesDoc): Promise<void> {
+  await journalWrite(client, { pk: ROUTES_PK, doc });
 }
 
 export function findRouteByCanonical(d: RoutesDoc, canonicalUrl: string): ExternalRoute | null {

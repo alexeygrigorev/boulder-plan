@@ -116,7 +116,7 @@ export const handler = async (event: ApiGatewayEvent) => {
   }
   const res = await route({ method, path: pathName, query, headers, body }, config).catch((err) => ({
     status: 500 as const,
-    body: { error: err instanceof Error ? err.message : "internal error" },
+    body: { error: !config.databaseUrl && err instanceof Error ? err.message : "internal error" },
   }));
   return {
     statusCode: res.status,

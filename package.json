@@ -8,7 +8,10 @@
     "ingest": "node --strip-types tools/ingest.ts",
     "md2yaml": "node --strip-types tools/md2yaml.ts",
     "dev": "npm --workspace backend run dev",
+    "start:http": "node backend/dist/src/http.js",
+    "migrate:local": "node backend/dist/src/migrate.js",
     "build": "npm --workspace backend run build && npm --workspace frontend run build",
-    "test": "npm --workspace backend run test"
+    "test": "npm --workspace backend run test",
+    "test:rehearsal": "node --test backend/rehearsal/postgres.test.ts"
   }
 }

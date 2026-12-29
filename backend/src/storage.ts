@@ -4,6 +4,9 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProgressEntry } from "./types.ts";
+import type { AppConfig } from "./config.ts";
+import type { Pool } from "pg";
+import { journalWrite, postgres, withWrite } from "./postgres.ts";
 
 export interface ProgressStore {
   get(date: string): Promise<ProgressEntry | null>;
@@ -107,7 +110,37 @@ class DynamoStore implements ProgressStore {
   }
 }
 
-export function createStore(): ProgressStore {
-  if (process.env.TABLE_NAME) return new DynamoStore(process.env.TABLE_NAME);
+export class PostgresStore implements ProgressStore {
+  private pool: Pool;
+
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
+
+  async get(date: string): Promise<ProgressEntry | null> {
+    return (await this.getMany([date])).get(date) ?? null;
+  }
+
+  async getMany(dates: string[]): Promise<Map<string, ProgressEntry>> {
+    if (!dates.length) return new Map();
+    const { rows } = await this.pool.query<{ pk: string; document: ProgressEntry }>(
+      "SELECT pk, document FROM boulder.items WHERE pk = ANY($1::text[])",
+      [dates.map((date) => `day#${date}`)],
+    );
+    return new Map(rows.map(({ pk, document }) => [pk.slice(4), document]));
+  }
+
+  async put(entry: ProgressEntry): Promise<ProgressEntry> {
+    await withWrite(this.pool, (client) => journalWrite(client, { ...entry, pk: `day#${entry.date}` }));
+    return entry;
+  }
+}
+
+export function createStore(config: Pick<AppConfig, "tableName" | "databaseUrl"> = {
+  tableName: process.env.TABLE_NAME,
+  databaseUrl: process.env.DATABASE_URL,
+}): ProgressStore {
+  if (config.databaseUrl) return new PostgresStore(postgres(config.databaseUrl));
+  if (config.tableName) return new DynamoStore(config.tableName);
   return new FileStore();
 }

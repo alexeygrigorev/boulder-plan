@@ -11,6 +11,7 @@ export interface AuthConfig {
 
 export interface AppConfig {
   tableName?: string;
+  databaseUrl?: string;
   jwtSecret: string;
   auth?: AuthConfig;
   frontendBuild?: string;
@@ -20,6 +21,8 @@ const DEV_JWT_SECRET = "local-dev-only-secret-not-for-production-use-000000";
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const tableName = env.TABLE_NAME?.trim() || undefined;
+  const databaseUrl = env.DATABASE_URL?.trim() || undefined;
+  if (tableName && databaseUrl) throw new Error("Configure only one Boulder database");
   const authValues = {
     baseUrl: env.AUTH_BASE_URL?.trim().replace(/\/$/, "") ?? "",
     clientId: env.AUTH_CLIENT_ID?.trim() ?? "",
@@ -42,7 +45,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
 
   const frontendBuild = env.FRONTEND_BUILD?.trim() || undefined;
-  return { tableName, jwtSecret, ...(auth ? { auth } : {}), ...(frontendBuild ? { frontendBuild } : {}) };
+  return { tableName, databaseUrl, jwtSecret, ...(auth ? { auth } : {}), ...(frontendBuild ? { frontendBuild } : {}) };
 }
 
 export function sharedAuthPublicConfig(auth: AuthConfig): Record<string, string> {

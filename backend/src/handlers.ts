@@ -8,7 +8,13 @@ import { loadConfig, sharedAuthPublicConfig, type AppConfig } from "./config.ts"
 import { bearerEmail, issueSessionToken } from "./jwt.ts";
 import { exchangeCognitoCode } from "./cognito.ts";
 import type { ProgressEntry } from "./types.ts";
-import { loadRoutesDoc, saveRoutesDoc, recordAttempt, deleteAttempt, setRouteStatus, startTimer, stopTimer, findRouteById } from "./routeStore.ts";
+import {
+  loadRoutesDoc as loadLegacyRoutes, saveRoutesDoc as saveLegacyRoutes,
+  loadPostgresRoutes, savePostgresRoutes,
+  recordAttempt, deleteAttempt, setRouteStatus, startTimer, stopTimer, findRouteById,
+  type RoutesDoc,
+} from "./routeStore.ts";
+import { postgres, withWrite, WritesFencedError } from "./postgres.ts";
 import { FAILURE_REASONS, ROUTE_STATUSES } from "./routeTypes.ts";
 import { createManualRoute, enrichRoute, isLiveRoutesEnabled, listGymRoutes, resolveQrLive } from "./routeApi.ts";
 import { checkSyncRateLimit, syncGymCatalogFromHtml } from "./catalogSync.ts";
@@ -31,6 +37,17 @@ export interface ApiResponse {
 
 const json = (body: unknown, status = 200): ApiResponse => ({ status, body });
 
+const ROUTE_WRITES = new Set([
+  "POST /api/gym/sync", "POST /api/qr/resolve", "POST /api/gym/routes", "PUT /api/gym/route",
+  "PUT /api/route/state", "POST /api/route/attempts", "DELETE /api/route/attempts",
+  "POST /api/route/timer/start", "POST /api/route/timer/stop",
+]);
+
+interface RouteDocuments {
+  load(): Promise<RoutesDoc>;
+  save(doc: RoutesDoc): Promise<void>;
+}
+
 export function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -48,8 +65,7 @@ function dayKind(date: string, format: string | null): "workout" | "sunday" | "r
 
 export async function route(req: ApiRequest, config: AppConfig = loadConfig()): Promise<ApiResponse> {
   const plan = loadPlan();
-  const store = createStore();
-  const { method, path, query, headers } = req;
+  const { method, path, headers } = req;
 
   if (method === "GET" && path === "/api/health") {
     return json({ ok: true, days: plan.days.length, period: plan.meta.period, auth: Boolean(config.auth) });
@@ -82,6 +98,43 @@ export async function route(req: ApiRequest, config: AppConfig = loadConfig()): 
     if (!config.auth) return json({ enabled: false, email: null });
     return json({ enabled: true, email });
   }
+  try {
+    if (!config.databaseUrl) {
+      return await routeData(req, config, { load: loadLegacyRoutes, save: saveLegacyRoutes });
+    }
+
+    const pool = postgres(config.databaseUrl);
+    if (ROUTE_WRITES.has(`${method} ${path}`)) {
+      return await withWrite(pool, async (client) => {
+        // Every mutation replaces the same document. Lock before reading it.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('boulder.routes#v1'))");
+        let changed: RoutesDoc | undefined;
+        const result = await routeData(req, config, {
+          load: () => loadPostgresRoutes(client),
+          save: async (doc) => { changed = doc; },
+        });
+        if (changed && result.status < 400) await savePostgresRoutes(client, changed);
+        return result;
+      });
+    }
+    return await routeData(req, config, {
+      load: () => loadPostgresRoutes(pool),
+      save: async () => { throw new Error("Route writes require a transaction"); },
+    });
+  } catch (error) {
+    if (error instanceof WritesFencedError) return json({ error: error.message, retryable: true }, 503);
+    throw error;
+  }
+}
+
+async function routeData(
+  req: ApiRequest,
+  config: AppConfig,
+  { load: loadRoutesDoc, save: saveRoutesDoc }: RouteDocuments,
+): Promise<ApiResponse> {
+  const plan = loadPlan();
+  const store = createStore(config);
+  const { method, path, query } = req;
   if (method === "GET" && path === "/api/days") {
     return json({
       period: plan.meta.period,
