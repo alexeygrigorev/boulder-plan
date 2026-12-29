@@ -10,23 +10,32 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { chromium, expect, type Browser } from "@playwright/test";
+import { CreateTableCommand, ListTablesCommand, PutItemCommand } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { issueSessionToken } from "../src/jwt.ts";
 import { exportRollback, replayRollback, snapshotDigest } from "../src/migration.ts";
 import { createPool, journalWrite, withWrite } from "../src/postgres.ts";
 import { createManualRoute } from "../src/routeApi.ts";
 import { seedDoc } from "../src/routeStore.ts";
 import { codeChallenge, fixtureAccount, fixtureSubject, startAuthFixture } from "./auth.ts";
+import { assertReplayableItem, DYNAMO_ITEM_LIMIT } from "../src/dynamo-item.ts";
+import { createLocalDynamoClient, LocalDynamo } from "../src/dynamo-local.ts";
 
 const exec = promisify(execFile);
 const session = process.env.BOULDER_AGENT_SESSION ?? `boulder-local-${process.pid}`;
 const dbName = `boulder-rehearsal-pg-${process.pid}`;
 const image = process.env.BOULDER_HTTP_IMAGE ?? "boulder-rehearsal:local";
 const pgImage = process.env.BOULDER_PG_IMAGE ?? "postgres:16-alpine";
+const dynamoImage = process.env.BOULDER_DYNAMO_IMAGE ??
+  "amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86";
+const dynamoTable = "boulder-rehearsal";
 const date = "2026-09-07";
 const secondDate = "2026-09-08";
 
 async function docker(args: string[], env = process.env): Promise<string> {
-  const { stdout } = await exec("docker", args, { env });
+  const host = env.DOCKER_HOST ?? "unix:///var/run/docker.sock";
+  if (!host.startsWith("unix:///")) throw new Error("The rehearsal needs a local Docker Unix socket");
+  const { stdout } = await exec("docker", ["--host", host, ...args], { env });
   return stdout.trim();
 }
 
@@ -68,6 +77,7 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
   await mkdir(".tmp", { recursive: true });
   const dir = await mkdtemp(".tmp/postgres-rehearsal-");
   const appName = `boulder-rehearsal-http-${process.pid}`;
+  const dynamoName = `boulder-rehearsal-dynamo-${process.pid}`;
   let browser: Browser | undefined;
   let closeClients: () => Promise<unknown> = async () => {};
   t.after(async () => {
@@ -77,7 +87,10 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
       try {
         await stop(appName);
       } finally {
-        await stop(dbName);
+        const stopped = await Promise.allSettled([stop(dbName), stop(dynamoName)]);
+        for (const result of stopped) {
+          if (result.status === "rejected") throw result.reason;
+        }
       }
     }
   });
@@ -89,6 +102,18 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
     "--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env", "POSTGRES_USER=rehearsal",
     "--env", "POSTGRES_DB=boulder", pgImage,
   ]);
+  await docker([
+    "run", "--rm", "--detach", "--pull=never", "--name", dynamoName,
+    "--label", `agent.session=${session}`, "--publish", "127.0.0.1::8000", dynamoImage,
+    "-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb", "-disableTelemetry",
+  ]);
+  const dynamoHost = await docker(["port", dynamoName, "8000/tcp"]);
+  assert.match(dynamoHost, /^127\.0\.0\.1:\d+$/);
+  const dynamoEndpoint = "http://" + dynamoHost;
+  const dynamo = createLocalDynamoClient(dynamoEndpoint);
+  const documents = DynamoDBDocumentClient.from(dynamo);
+  const source = new LocalDynamo(dynamoEndpoint, dynamoTable);
+  closeClients = async () => { source.close(); dynamo.destroy(); };
   const host = await docker(["port", dbName, "5432/tcp"]);
   assert.match(host, /^127\.0\.0\.1:\d+$/);
   const dbUrl = `postgresql://rehearsal@${host}/boulder`;
@@ -98,7 +123,11 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
   const auth = await startAuthFixture(origin);
-  closeClients = () => Promise.all([browser?.close(), pool.end(), emptyPool.end(), auth.close()]);
+  closeClients = async () => {
+    source.close();
+    dynamo.destroy();
+    await Promise.all([browser?.close(), pool.end(), emptyPool.end(), auth.close()]);
+  };
 
   const jwtSecret = randomBytes(48).toString("base64url");
   const appEnv = {
@@ -107,9 +136,12 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
   };
   const existingSession = issueSessionToken(fixtureSubject, fixtureAccount, jwtSecret);
 
-  async function cli(args: string[], databaseUrl = dbUrl): Promise<string> {
+  async function cli(args: string[], databaseUrl = dbUrl, endpoint = dynamoEndpoint): Promise<string> {
     const { stdout } = await exec(process.execPath, ["backend/dist/src/migrate.js", ...args], {
-      env: { ...process.env, DATABASE_URL: databaseUrl },
+      env: {
+        ...process.env, DATABASE_URL: databaseUrl,
+        BOULDER_DYNAMO_LOCAL_ENDPOINT: endpoint, BOULDER_DYNAMO_LOCAL_TABLE: dynamoTable,
+      },
     });
     return stdout.trim();
   }
@@ -131,6 +163,18 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
   }
 
   await waitFor(async () => (await pool.query("SELECT 1")).rowCount === 1);
+  async function createTable(table: string): Promise<void> {
+    await dynamo.send(new CreateTableCommand({
+      TableName: table, BillingMode: "PAY_PER_REQUEST",
+      KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+      AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
+    }));
+  }
+  await waitFor(async () => {
+    await dynamo.send(new ListTablesCommand({}));
+    return true;
+  });
+  await createTable(dynamoTable);
   await pool.query("CREATE DATABASE empty_baseline");
   const emptyFile = join(dir, "empty.json");
   await writeFile(emptyFile, "[]", { mode: 0o600 });
@@ -147,7 +191,8 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
   });
 
   const legacy = { pk: `day#${date}`, date, checks: { b01: true }, note: "synthetic baseline",
-    extra: { retained: true, text: "legacy\0value" }, updatedAt: "2026-09-08T10:00:00.000Z" };
+    extra: { retained: true, text: "legacy\0value", list: [0.1, null, false, "界"], empty: {} },
+    updatedAt: "2026-09-08T10:00:00.000Z" };
   const routes = seedDoc();
   routes.routes = [];
   const routeId = createManualRoute(routes, {
@@ -156,7 +201,43 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
   }, "2026-09-08T10:00:00.000Z").id;
   const baseline = [{ pk: "routes#v1", doc: routes }, legacy];
   const baselineFile = join(dir, "baseline.json");
-  await writeFile(baselineFile, JSON.stringify(baseline), { mode: 0o600 });
+  for (const Item of baseline) await documents.send(new PutCommand({ TableName: dynamoTable, Item }));
+
+  await t.test("loopback-only paginated source scan preserves JSON and refuses incompatible native values", async () => {
+    for (const endpoint of [
+      "", "https://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1",
+      "http://127.0.0.2:8000", "http://127.0.0.1:8000@elsewhere.invalid:8000",
+    ]) {
+      assert.throws(() => new LocalDynamo(endpoint, dynamoTable), /explicit HTTP loopback port/);
+    }
+    await assert.rejects(cli(["scan-source", baselineFile], dbUrl, "http://192.0.2.1:8000"), /loopback port/);
+    assert.equal(snapshotDigest(await source.scan(undefined, 1)), snapshotDigest(baseline));
+    assert.equal(await cli(["scan-source", baselineFile]), "Scanned 2 items");
+    const typeTable = "boulder-rehearsal-types";
+    await createTable(typeTable);
+    const typed = new LocalDynamo(dynamoEndpoint, typeTable);
+    try {
+      for (const extra of [
+        { SS: ["synthetic"] }, { B: new Uint8Array([0]) }, { N: "0.1234567890123456789" },
+      ]) {
+        await dynamo.send(new PutItemCommand({ TableName: typeTable, Item: {
+          pk: { S: legacy.pk }, date: { S: date }, checks: { M: {} }, extra,
+        } }));
+        await assert.rejects(typed.scan(), /outside the Boulder JSON contract|cannot be replayed/);
+      }
+      const max = { pk: legacy.pk, date, checks: {}, note: "" };
+      const fixedBytes = Buffer.byteLength(max.pk + max.date + "pkdatechecksnote") + 3; // empty map overhead
+      max.note = "x".repeat(DYNAMO_ITEM_LIMIT - fixedBytes);
+      assert.doesNotThrow(() => assertReplayableItem(max));
+      await documents.send(new PutCommand({ TableName: typeTable, Item: max }));
+      const tooLarge = { ...max, note: max.note + "界".repeat(4) };
+      assert.throws(() => assertReplayableItem(tooLarge), /400 KiB/);
+      await assert.rejects(documents.send(new PutCommand({ TableName: typeTable, Item: tooLarge })),
+        { name: "ValidationException" });
+    } finally {
+      typed.close();
+    }
+  });
 
   await t.test("import and startup remain fenced until opened", async () => {
     await cli(["init"]);
@@ -278,6 +359,18 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
     });
   });
 
+  await t.test("HTTP rejects progress and route items that cannot be replayed", async () => {
+    const journalCount = async () => (await pool.query("SELECT count(*) FROM boulder.write_journal")).rows[0].count;
+    const before = await journalCount();
+    const oversized = "界".repeat(140_000);
+    await http("/api/progress", 413, { method: "PUT", body: { date, checks: { b01: oversized } } });
+    await http("/api/gym/route", 413, { method: "PUT", body: { id: routeId, patch: { name: oversized } } });
+    await http("/api/progress", 400, { method: "PUT", body: { date, checks: { b01: 1e-150 } } });
+    assert.equal(await journalCount(), before);
+    assert.deepEqual(await http(`/api/progress?date=${date}`, 200), legacy);
+    assert.equal((await http(`/api/route?id=${routeId}`, 200)).route.name, "Synthetic route");
+  });
+
   await t.test("drain fence and reverse replay reconcile full snapshots", async () => {
     const written = { pk: `day#${date}`, date, checks: { b01: false }, note: "synthetic post-cutover edit" };
     const begun = Promise.withResolvers<void>();
@@ -321,5 +414,49 @@ test("Boulder SQL migration, authenticated save/resume, and fenced rollback", { 
       /out of order/);
     assert.throws(() => replayRollback(baseline, { ...bundle, changes: bundle.changes.slice(0, -1) }),
       /failed reconciliation/);
+  });
+
+  await t.test("native reverse apply detects conflicts and resumes an interrupted copy", async () => {
+    const bundle = await exportRollback(pool);
+    const bundleFile = join(dir, "rollback.json");
+    const conflicting = { ...legacy, note: "synthetic drift" };
+    const put = (Item: Record<string, unknown>, TableName = dynamoTable) =>
+      documents.send(new PutCommand({ TableName, Item }));
+    await assert.rejects(source.applyRollback([], bundle), /does not match/);
+    await put(conflicting);
+    await assert.rejects(source.applyRollback(baseline, bundle), /conflict before apply/);
+    assert.equal(snapshotDigest(await source.scan()), snapshotDigest([baseline[0], conflicting]));
+    await put(legacy);
+
+    const raceTable = "boulder-rehearsal-race";
+    await createTable(raceTable);
+    for (const item of baseline) await put(item, raceTable);
+    const race = new LocalDynamo(dynamoEndpoint, raceTable);
+    try {
+      await assert.rejects(race.applyRollback(baseline, bundle, {
+        onApplied: async () => { await put(conflicting, raceTable); },
+      }), /conflict during apply/);
+      assert.equal((await race.scan()).find((item) => item.pk === legacy.pk)?.note, conflicting.note);
+      await put(legacy, raceTable);
+      const unexpected = { pk: "day#2026-09-11", date: "2026-09-11", checks: {} };
+      await assert.rejects(race.applyRollback(baseline, bundle, {
+        onApplied: async () => { await put(unexpected, raceTable); },
+      }), /full readback differs/);
+    } finally {
+      race.close();
+    }
+
+    const interrupted = new AbortController();
+    await assert.rejects(source.applyRollback(baseline, bundle, {
+      signal: interrupted.signal,
+      onApplied: () => interrupted.abort(new Error("synthetic replay interruption")),
+    }), /synthetic replay interruption/);
+    const partial = await source.scan(undefined, 1);
+    assert.equal(partial.length, baseline.length);
+    assert.notEqual(snapshotDigest(partial), bundle.baselineSha256);
+    assert.notEqual(snapshotDigest(partial), bundle.finalSha256);
+    assert.equal(await cli(["apply-rollback", baselineFile, bundleFile]), "Applied 2 items and verified 3 by full readback");
+    assert.equal(snapshotDigest(await source.scan(undefined, 1)), bundle.finalSha256);
+    assert.equal(await cli(["apply-rollback", baselineFile, bundleFile]), "Applied 0 items and verified 3 by full readback");
   });
 });

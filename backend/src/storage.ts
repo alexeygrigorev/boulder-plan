@@ -55,15 +55,15 @@ export class FileStore implements ProgressStore {
 
 // Один клиент на весь Lambda-инстанс: раньше каждый get() создавал новый
 // DynamoDBClient, и /api/activity открывал 186 клиентов параллельно.
-let sharedDocPromise: Promise<import("@aws-sdk/lib-dynamodb").DynamoDBDocumentClient> | null = null;
+let sharedDocPromise: Promise<import("@aws-sdk/lib-dynamodb").DynamoDBDocument> | null = null;
 
-async function sharedDoc(): Promise<import("@aws-sdk/lib-dynamodb").DynamoDBDocumentClient> {
+async function sharedDoc(): Promise<import("@aws-sdk/lib-dynamodb").DynamoDBDocument> {
   if (!sharedDocPromise) {
     sharedDocPromise = (async () => {
       // Ленивый импорт, чтобы локально не тянуть @aws-sdk.
       const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
-      const { DynamoDBDocumentClient } = await import("@aws-sdk/lib-dynamodb");
-      return new DynamoDBDocumentClient(new DynamoDBClient({}));
+      const { DynamoDBDocument } = await import("@aws-sdk/lib-dynamodb");
+      return DynamoDBDocument.from(new DynamoDBClient({}));
     })();
     sharedDocPromise.catch(() => {
       sharedDocPromise = null;

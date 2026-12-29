@@ -1,5 +1,6 @@
 import pg from "pg";
 import type { PoolClient } from "pg";
+import { assertReplayableItem } from "./dynamo-item.ts";
 
 export type BoulderItem = { pk: string } & Record<string, unknown>;
 export type Database = pg.Pool | PoolClient;
@@ -64,6 +65,7 @@ export async function getItem(db: Database, pk: string): Promise<BoulderItem | n
 }
 
 export async function upsertItem(db: PoolClient, item: BoulderItem): Promise<void> {
+  assertReplayableItem(item);
   await db.query(
     `INSERT INTO boulder.items (pk, document) VALUES ($1, $2)
      ON CONFLICT (pk) DO UPDATE SET document = EXCLUDED.document`,

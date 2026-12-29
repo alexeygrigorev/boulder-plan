@@ -15,6 +15,7 @@ import {
   type RoutesDoc,
 } from "./routeStore.ts";
 import { postgres, withWrite, WritesFencedError } from "./postgres.ts";
+import { DynamoItemError } from "./dynamo-item.ts";
 import { FAILURE_REASONS, ROUTE_STATUSES } from "./routeTypes.ts";
 import { createManualRoute, enrichRoute, isLiveRoutesEnabled, listGymRoutes, resolveQrLive } from "./routeApi.ts";
 import { checkSyncRateLimit, syncGymCatalogFromHtml } from "./catalogSync.ts";
@@ -123,6 +124,7 @@ export async function route(req: ApiRequest, config: AppConfig = loadConfig()): 
     });
   } catch (error) {
     if (error instanceof WritesFencedError) return json({ error: error.message, retryable: true }, 503);
+    if (error instanceof DynamoItemError) return json({ error: error.message }, error.status);
     throw error;
   }
 }

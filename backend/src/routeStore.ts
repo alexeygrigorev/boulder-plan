@@ -91,8 +91,8 @@ function normalizeDoc(raw: unknown): RoutesDoc {
 
 async function loadDynamoDoc(table: string): Promise<RoutesDoc | null> {
   const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
-  const { DynamoDBDocumentClient } = await import("@aws-sdk/lib-dynamodb");
-  const doc = new DynamoDBDocumentClient(new DynamoDBClient({}));
+  const { DynamoDBDocument } = await import("@aws-sdk/lib-dynamodb");
+  const doc = DynamoDBDocument.from(new DynamoDBClient({}));
   const res = (await doc.get({ TableName: table, Key: { pk: ROUTES_PK } })) as { Item?: { doc?: unknown } };
   if (!res.Item?.doc) return null;
   return normalizeDoc(res.Item.doc);
@@ -100,8 +100,8 @@ async function loadDynamoDoc(table: string): Promise<RoutesDoc | null> {
 
 async function saveDynamoDoc(table: string, d: RoutesDoc): Promise<void> {
   const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
-  const { DynamoDBDocumentClient } = await import("@aws-sdk/lib-dynamodb");
-  const doc = new DynamoDBDocumentClient(new DynamoDBClient({}));
+  const { DynamoDBDocument } = await import("@aws-sdk/lib-dynamodb");
+  const doc = DynamoDBDocument.from(new DynamoDBClient({}));
   await doc.put({ TableName: table, Item: { pk: ROUTES_PK, doc: d } });
 }
 

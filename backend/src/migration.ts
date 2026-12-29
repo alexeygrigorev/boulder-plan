@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { transaction, upsertItem, type BoulderItem } from "./postgres.ts";
+import { assertReplayableItem, DynamoItemError } from "./dynamo-item.ts";
 
 export class MigrationError extends Error {}
 
@@ -9,7 +10,7 @@ interface JournalEntry {
   document: BoulderItem;
 }
 
-interface RollbackBundle {
+export interface RollbackBundle {
   version: 1;
   baselineSha256: string;
   finalSha256: string;
@@ -32,6 +33,12 @@ export function parseSnapshot(raw: unknown): BoulderItem[] {
       : /^day#\d{4}-\d{2}-\d{2}$/.test(item.pk) && item.date === item.pk.slice(4) &&
         item.checks !== null && typeof item.checks === "object";
     if (!valid) throw new MigrationError("Snapshot contains an unsupported Boulder item");
+    try {
+      assertReplayableItem(item);
+    } catch (error) {
+      if (error instanceof DynamoItemError) throw new MigrationError(error.message);
+      throw error;
+    }
     keys.add(item.pk);
   }
   return raw as BoulderItem[];
@@ -94,10 +101,12 @@ export async function exportRollback(pool: Pool): Promise<RollbackBundle> {
     const { rows: changes } = await client.query<JournalEntry>(
       "SELECT seq::text, document FROM boulder.write_journal ORDER BY seq",
     );
+    // Databases created before the replay guard may contain non-replayable data.
+    for (const change of changes) parseSnapshot([change.document]);
     return {
       version: 1,
       baselineSha256: state.baseline_sha256,
-      finalSha256: snapshotDigest(await readItems(client)),
+      finalSha256: snapshotDigest(parseSnapshot(await readItems(client))),
       changes,
     };
   });
