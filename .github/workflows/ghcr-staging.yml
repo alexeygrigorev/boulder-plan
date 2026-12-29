@@ -148,5 +148,3 @@ jobs:
     with:
       artifact_id: ${{ needs.verify.outputs.artifact_id }}
       archive_sha256: ${{ needs.verify.outputs.archive_sha256 }}
-    secrets:
-      registry_token: ${{ github.token }}

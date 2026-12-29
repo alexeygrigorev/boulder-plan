@@ -9,10 +9,6 @@ on:
       archive_sha256:
         required: true
         type: string
-    secrets:
-      registry_token:
-        description: The calling workflow's ephemeral GitHub token
-        required: true
     outputs:
       digest:
         value: ${{ jobs.publish.outputs.digest }}
@@ -58,9 +54,14 @@ jobs:
       - name: Publish and report the registry digest
         id: push
         env:
-          REGISTRY_TOKEN: ${{ secrets.registry_token }}
+          REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ -z "$REGISTRY_TOKEN" ]]; then
+            echo 'GHCR publish failed (missing job token)' >&2
+            exit 1
+          fi
+
           # Docker calls this helper over a private pipe. The config and helper contain no token.
           export DOCKER_CONFIG
           DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/ghcr-config.XXXXXX")
@@ -73,21 +74,35 @@ jobs:
 
           if sys.argv[1:] != ["get"] or sys.stdin.read().strip() != "ghcr.io":
               sys.exit(1)
-          json.dump({"Username": os.environ["GITHUB_ACTOR"], "Secret": os.environ["REGISTRY_TOKEN"]}, sys.stdout)
+          print(json.dumps({"Username": os.environ["GITHUB_ACTOR"], "Secret": os.environ["REGISTRY_TOKEN"]}))
           PYTHON
           chmod 700 "$DOCKER_CONFIG/docker-credential-ghcr-env"
           export PATH="$DOCKER_CONFIG:$PATH"
 
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
           tag="$repository:sha-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          docker tag staging-image:verified "$tag"
+          if ! docker tag staging-image:verified "$tag" >/dev/null 2>&1; then
+            echo 'GHCR publish failed (local image tagging)' >&2
+            exit 1
+          fi
           if ! push_output=$(docker push "$tag" 2>&1); then
-            echo 'GHCR push failed' >&2
+            # Only emit fixed classifications. Docker output can contain credential details.
+            case "${push_output,,}" in
+              *"error getting credentials"*|*"docker-credential-"*) reason='credential helper' ;;
+              *"permission_denied"*|*"insufficient_scope"*|*"denied:"*|*"forbidden"*) reason='registry authorization' ;;
+              *"unauthorized"*|*"authentication required"*|*"no basic auth credentials"*) reason='registry authentication' ;;
+              *"timeout"*|*"no such host"*|*"connection refused"*|*"connection reset"*) reason='registry connectivity' ;;
+              *) reason='unclassified Docker push error' ;;
+            esac
+            printf 'GHCR push failed (%s)\n' "$reason" >&2
             exit 1
           fi
           unset REGISTRY_TOKEN
           digest_pattern='(^|[[:space:]])digest:[[:blank:]]+(sha256:[0-9a-f]{64})([[:space:]]|$)'
-          [[ "$push_output" =~ $digest_pattern ]]
+          if [[ ! "$push_output" =~ $digest_pattern ]]; then
+            echo 'GHCR push completed but Docker reported no manifest digest' >&2
+            exit 1
+          fi
           digest=${BASH_REMATCH[2]}
           printf 'digest=%s\nimage=%s@%s\n' "$digest" "$repository" "$digest" >> "$GITHUB_OUTPUT"
           printf 'Image %s@%s\n\nRevision %s\n\nSource %s/%s\n' \
