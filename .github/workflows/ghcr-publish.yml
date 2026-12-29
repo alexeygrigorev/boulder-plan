@@ -1,0 +1,94 @@
+name: Publish tested image to GHCR
+
+on:
+  workflow_call:
+    inputs:
+      artifact_id:
+        required: true
+        type: string
+      archive_sha256:
+        required: true
+        type: string
+    secrets:
+      registry_token:
+        description: The calling workflow's ephemeral GitHub token
+        required: true
+    outputs:
+      digest:
+        value: ${{ jobs.publish.outputs.digest }}
+      image:
+        value: ${{ jobs.publish.outputs.image }}
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging/ghcr' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - name: Download the tested image from this run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.artifact_id }}
+          path: ${{ runner.temp }}/ghcr-image
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify the tested image
+        env:
+          EXPECTED_ARCHIVE_SHA: ${{ inputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          archive="$RUNNER_TEMP/ghcr-image/image.tar"
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA" "$archive" | sha256sum --check
+          docker load --input "$archive"
+          platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' staging-image:verified)
+          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' staging-image:verified)
+          source=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' staging-image:verified)
+          [[ "$platform" == linux/amd64 ]]
+          [[ "$revision" == "$GITHUB_SHA" && "$source" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ]]
+
+      - name: Publish and report the registry digest
+        id: push
+        env:
+          REGISTRY_TOKEN: ${{ secrets.registry_token }}
+        run: |
+          set -euo pipefail
+          # Docker calls this helper over a private pipe. The config and helper contain no token.
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/ghcr-config.XXXXXX")
+          printf '%s\n' '{"credHelpers":{"ghcr.io":"ghcr-env"}}' > "$DOCKER_CONFIG/config.json"
+          cat > "$DOCKER_CONFIG/docker-credential-ghcr-env" <<'PYTHON'
+          #!/usr/bin/env python3
+          import json
+          import os
+          import sys
+
+          if sys.argv[1:] != ["get"] or sys.stdin.read().strip() != "ghcr.io":
+              sys.exit(1)
+          json.dump({"Username": os.environ["GITHUB_ACTOR"], "Secret": os.environ["REGISTRY_TOKEN"]}, sys.stdout)
+          PYTHON
+          chmod 700 "$DOCKER_CONFIG/docker-credential-ghcr-env"
+          export PATH="$DOCKER_CONFIG:$PATH"
+
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$repository:sha-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag staging-image:verified "$tag"
+          if ! push_output=$(docker push "$tag" 2>&1); then
+            echo 'GHCR push failed' >&2
+            exit 1
+          fi
+          unset REGISTRY_TOKEN
+          digest_pattern='(^|[[:space:]])digest:[[:blank:]]+(sha256:[0-9a-f]{64})([[:space:]]|$)'
+          [[ "$push_output" =~ $digest_pattern ]]
+          digest=${BASH_REMATCH[2]}
+          printf 'digest=%s\nimage=%s@%s\n' "$digest" "$repository" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Image %s@%s\n\nRevision %s\n\nSource %s/%s\n' \
+            "$repository" "$digest" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"

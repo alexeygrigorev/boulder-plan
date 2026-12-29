@@ -1,0 +1,152 @@
+name: GHCR staging
+
+on:
+  push:
+    branches: [staging/ghcr]
+
+permissions: {}
+
+concurrency:
+  group: ghcr-staging
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging/ghcr' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      archive_sha256: ${{ steps.save.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build Linux amd64 image
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag staging-image:verified .
+
+      - name: Smoke-test the image with isolated synthetic Postgres
+        shell: bash
+        run: |
+          set -euo pipefail
+          session="${AGENT_SESSION:-ghcr-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}"
+          db="$session-db"
+          app="$session-app"
+          guard="$session-guard"
+          migrate="$session-migrate"
+          cleanup() {
+            docker stop --time 2 "$app" "$guard" "$migrate" "$db" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          docker run --rm --detach --name "$db" --label "agent.session=$session" \
+            --network none --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev \
+            --env POSTGRES_HOST_AUTH_METHOD=trust --env POSTGRES_DB=fixture \
+            postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139 >/dev/null
+          for _ in {1..30}; do
+            if docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres -d fixture; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres -d fixture
+          database_url=postgresql://postgres@127.0.0.1:5432/fixture
+
+          # The production entry point must reject a missing shared-auth configuration.
+          if startup=$(timeout 15s docker run --rm --name "$guard" --label "agent.session=$session" \
+              --network none --env "DATABASE_URL=$database_url" staging-image:verified 2>&1); then
+            echo 'Boulder started without shared auth' >&2
+            exit 1
+          fi
+          [[ "$startup" == *'Boulder HTTP requires shared auth'* ]]
+
+          docker run --rm --interactive --name "$migrate" --label "agent.session=$session" \
+            --network "container:$db" --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --env "DATABASE_URL=$database_url" \
+            staging-image:verified sh -ec '
+              node backend/dist/src/migrate.js init
+              node backend/dist/src/migrate.js import /dev/stdin
+            ' <<< '[]'
+
+          # Fixture auth values exercise configuration and rejection without an auth provider.
+          docker run --rm --detach --name "$app" --label "agent.session=$session" \
+            --network "container:$db" --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --env "DATABASE_URL=$database_url" --env BETA7_OFF=1 \
+            --env JWT_SECRET=fixture-only-signing-value-for-isolated-ci-never-use-live \
+            --env AUTH_BASE_URL=https://auth.invalid --env AUTH_CLIENT_ID=fixture \
+            --env AUTH_CALLBACK_URL=https://app.invalid/callback --env AUTH_LOGOUT_URL=https://app.invalid/ \
+            --env AUTH_ISSUER=https://auth.invalid --env AUTH_JWKS_URL=https://auth.invalid/jwks \
+            staging-image:verified >/dev/null
+
+          docker exec -i "$app" node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import { setTimeout } from 'node:timers/promises';
+
+          const request = (path, options) => fetch('http://127.0.0.1:3000' + path, {
+            signal: AbortSignal.timeout(2000), ...options,
+          });
+          let ready;
+          for (let attempt = 0; attempt < 30; attempt++) {
+            ready = await request('/readyz').catch(() => undefined);
+            if (ready?.ok) break;
+            await setTimeout(1000);
+          }
+          assert.equal(ready?.status, 200);
+          assert.deepEqual(await ready.json(), { ready: true });
+          assert.notEqual(process.getuid(), 0);
+
+          const page = await request('/');
+          assert.equal(page.status, 200);
+          const html = await page.text();
+          assert.ok(html.includes('<div id="app">'), 'The SPA mount point is missing');
+          const asset = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+          assert.ok(asset, 'The built JavaScript asset is missing');
+          assert.equal((await request(asset)).status, 200);
+          const config = await request('/api/auth/config');
+          assert.equal((await config.json()).enabled, true);
+          assert.equal((await request('/api/auth/me')).status, 401);
+          assert.equal((await request('/api/progress')).status, 401);
+          assert.equal((await request('/api/auth/me', {
+            headers: { authorization: 'Bearer invalid' },
+          })).status, 401);
+          JS
+
+      - name: Save the tested image
+        id: save
+        run: |
+          set -euo pipefail
+          docker save --output "$RUNNER_TEMP/image.tar" staging-image:verified
+          checksum=$(sha256sum "$RUNNER_TEMP/image.tar")
+          printf 'archive_sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Pass the tested image to the publish job
+        id: upload
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging/ghcr' && !github.event.deleted
+    permissions:
+      packages: write
+    uses: ./.github/workflows/ghcr-publish.yml
+    with:
+      artifact_id: ${{ needs.verify.outputs.artifact_id }}
+      archive_sha256: ${{ needs.verify.outputs.archive_sha256 }}
+    secrets:
+      registry_token: ${{ github.token }}
